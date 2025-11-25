@@ -1,0 +1,41 @@
+Merkle root:
+
+- Hash-uirea initiala a tranzactiilor:
+    - Se calculează hash-ul fiecărei tranzacții individuale
+    - Fiecare thread GPU procesează o singură tranzacție
+    - Se rulează un kernel CUDA (hash_transactions_kernel) care aplică funcția apply_sha256 în paralel
+    - Paralelizarea pe GPU reduce drastic timpul de procesare
+
+- Construirea arborelui Merkle - paralizare de perechi
+    - Se combină hash-urile două câte două și se calculează un nou hash pentru fiecare pereche
+    - La fiecare nivel al arborelui, rulează un alt kernel CUDA (hash_pairs_kernel)
+    - Fiecare thread GPU combină două hash-uri și calculează un nou hash
+    - Dacă numărul de hash-uri este impar, ultimul este duplicat pentru a forma o pereche
+    - Formarea fiecărui hash nou (dintr-o pereche) este independentă de celelalte perechi
+    - Paralelizarea asigură că toate perechile sunt procesate simultan, reducând timpul de calcul pentru fiecare nivel din arbore
+    - Pentru a evita conflictele de scriere pe același buffer în timpul construcției arborelui:
+        - Un buffer este folosit ca input, iar celălalt ca output.
+        - După fiecare nivel de procesare, rolurile celor două se inversează.
+        - Alternarea lor (current și 1 - current) ajută la reutilizarea eficientă a memoriei și evită alocări multiple.
+
+
+Find nonce:
+
+- find_nonce_kernel:
+    - Se calculează ID-ul global al thread-ului (tid) și numărul total de thread-uri (total_threads), astfel încât fiecare thread proceseaza nonce-uri de forma tid + k * total_threads
+    - Se copiază local în local_input conținutul inițial al blocului (block_content), care va fi baza pentru fiecare combinație de nonce
+    - Pentru fiecare nonce alocat thread-ului:
+        - Dacă alt thread a găsit deja un nonce valid (*nonce_out <= nonce), thread-ul curent oprește căutarea pentru a evita muncă inutilă
+        - Nonce-ul curent este convertit în string direct în kernel folosind o versiune inline intToString pentru a evita apeluri externe
+        - Se concatenează stringul rezultat în bufferul local_input
+        - Se calculează SHA-256 asupra bufferului complet
+        - Dacă hash-ul rezultat este mai mic sau egal cu dificultatea dată se încearcă actualizarea nonce_out folosind atomicMin, astfel încât doar nonce-ul cel mai mic valid să fie păstrat
+- find_nonce:
+    - Alocă și transferă pe GPU: difficulty, block_content, și nonce_out
+    - Inițializează nonce_out cu 0xFFFFFFFF, semnalând că încă nu s-a găsit un nonce valid
+    - Lansează kernelul find_nonce_kernel cu 64 blocuri și 256 thread-uri per bloc (prin trial and error)
+    - După execuția kernelului, copiază nonce_out de pe device înapoi pe CPU
+    - Dacă nu s-a găsit niciun nonce valid (*valid_nonce == 0xFFFFFFFF), se returnează 1
+    - Dacă s-a găsit un nonce valid:
+        - Se construiește pe CPU un buffer final (full_input) cu conținutul blocului și nonce-ul ca string (folosind sprintf)
+        - Se calculează SHA-256 final și se returnează hash-ul valid împreună cu nonce-ul
